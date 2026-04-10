@@ -1,4 +1,9 @@
 export type Category = 'nouns' | 'verbs' | 'particles';
+export type LearningSkill =
+  | 'learnGermanPhrase'
+  | 'learnJapanesePhrase'
+  | 'learnVocabulary'
+  | 'learnGapText';
 
 export type Role = 'tutor' | 'user';
 
@@ -29,6 +34,11 @@ export interface VocabularyEntry {
 export interface StudyPrompt {
   cardId: string;
   direction: 'jp-to-en' | 'en-to-jp';
+  skill: LearningSkill;
+  gapText?: string;
+  gapTextHint?: string;
+  sentencePrompt?: string;
+  expectedSentence?: string;
 }
 
 const TABLE_HEADER =
@@ -107,7 +117,11 @@ function stringifyRemembered(value: boolean | null): string {
   return '';
 }
 
-export function pickNextPrompt(entries: VocabularyEntry[], previousCardId?: string): StudyPrompt | null {
+export function pickNextPrompt(
+  entries: VocabularyEntry[],
+  skill: LearningSkill,
+  previousCardId?: string,
+): StudyPrompt | null {
   if (!entries.length) {
     return null;
   }
@@ -129,11 +143,16 @@ export function pickNextPrompt(entries: VocabularyEntry[], previousCardId?: stri
   });
 
   const nextCard = sorted.find((entry) => entry.id !== previousCardId) ?? sorted[0];
-  const direction = nextCard.category === 'particles' ? 'en-to-jp' : nextCard.successStreak % 2 === 0 ? 'en-to-jp' : 'jp-to-en';
+  const direction = pickDirection(nextCard, skill);
 
   return {
     cardId: nextCard.id,
     direction,
+    skill,
+    ...(skill === 'learnGermanPhrase' || skill === 'learnJapanesePhrase'
+      ? buildSentencePrompt(nextCard, skill)
+      : {}),
+    ...(skill === 'learnGapText' ? buildGapTextPrompt(nextCard) : {}),
   };
 }
 
@@ -141,7 +160,7 @@ export function findEntry(entries: VocabularyEntry[], cardId: string): Vocabular
   return entries.find((entry) => entry.id === cardId);
 }
 
-export function createIntro(entries: VocabularyEntry[]): string {
+export function createIntro(entries: VocabularyEntry[], skill: LearningSkill): string {
   const dueCount = entries.filter((entry) => entry.nextReviewAt <= isoToday()).length;
   const dueText =
     dueCount === 1 ? '1 Lerninhalt ist gerade faellig.' : `${dueCount} Lerninhalte sind gerade faellig.`;
@@ -149,11 +168,24 @@ export function createIntro(entries: VocabularyEntry[]): string {
   return [
     'Japanisch-Tutor bereit.',
     dueText,
+    `Aktive Sitzung: ${getLearningSkillLabel(skill)}.`,
     'Antworte je nach Aufgabe auf Deutsch, Japanisch, in Kana oder in Romaji.',
   ].join(' ');
 }
 
 export function buildQuestion(entry: VocabularyEntry, prompt: StudyPrompt): string {
+  if (prompt.skill === 'learnGapText') {
+    return `Fuelle die Luecke: ${prompt.gapText} Hinweis: ${prompt.gapTextHint}`;
+  }
+
+  if (prompt.skill === 'learnGermanPhrase') {
+    return `Uebersetze den ganzen Satz ins Deutsche: ${prompt.sentencePrompt}`;
+  }
+
+  if (prompt.skill === 'learnJapanesePhrase') {
+    return `Bilde einen ganzen japanischen Satz: ${prompt.sentencePrompt} Hinweis: ${entry.notes}`;
+  }
+
   const base =
     prompt.direction === 'en-to-jp'
       ? `Wie sagt man "${entry.english}" auf Japanisch?`
@@ -176,6 +208,18 @@ export function evaluateAnswer(
 
   if (!normalizedInput) {
     return false;
+  }
+
+  if (prompt.skill === 'learnGermanPhrase' && prompt.expectedSentence) {
+    return normalize(prompt.expectedSentence) === normalizedInput;
+  }
+
+  if (prompt.skill === 'learnJapanesePhrase' && prompt.expectedSentence) {
+    const accepted = prompt.expectedSentence
+      .split('|')
+      .map((candidate) => normalize(candidate));
+
+    return accepted.some((candidate) => candidate === normalizedInput);
   }
 
   if (prompt.direction === 'jp-to-en') {
@@ -228,6 +272,32 @@ export function buildFeedback(entry: VocabularyEntry, success: boolean): string 
   return `Noch nicht ganz. ${correction} ${entry.notes} Ich ziehe es vor, damit du es am ${entry.nextReviewAt} wieder siehst.`;
 }
 
+export function getLearningSkillLabel(skill: LearningSkill): string {
+  switch (skill) {
+    case 'learnGermanPhrase':
+      return 'learnGermanPhrase';
+    case 'learnJapanesePhrase':
+      return 'learnJapanesePhrase';
+    case 'learnVocabulary':
+      return 'learnVocabulary';
+    case 'learnGapText':
+      return 'learnGapText';
+  }
+}
+
+export function getLearningSkillDescription(skill: LearningSkill): string {
+  switch (skill) {
+    case 'learnGermanPhrase':
+      return 'Ganze japanische Saetze ins Deutsche';
+    case 'learnJapanesePhrase':
+      return 'Ganze Saetze mit Grammatik auf Japanisch';
+    case 'learnVocabulary':
+      return 'Gemischte Wiederholung in beide Richtungen';
+    case 'learnGapText':
+      return 'Lueckentext mit kurzem Kontext';
+  }
+}
+
 export function exportFileName(category: Category): string {
   return `${category}.md`;
 }
@@ -255,4 +325,169 @@ function addDays(date: string, days: number): string {
   const value = new Date(`${date}T00:00:00`);
   value.setDate(value.getDate() + days);
   return value.toISOString().slice(0, 10);
+}
+
+function pickDirection(entry: VocabularyEntry, skill: LearningSkill): 'jp-to-en' | 'en-to-jp' {
+  switch (skill) {
+    case 'learnGermanPhrase':
+      return 'jp-to-en';
+    case 'learnJapanesePhrase':
+      return 'en-to-jp';
+    case 'learnGapText':
+      return 'en-to-jp';
+    case 'learnVocabulary':
+      return entry.category === 'particles' ? 'en-to-jp' : entry.successStreak % 2 === 0 ? 'en-to-jp' : 'jp-to-en';
+  }
+}
+
+function buildGapTextPrompt(entry: VocabularyEntry): Pick<StudyPrompt, 'gapText' | 'gapTextHint'> {
+  switch (entry.category) {
+    case 'nouns':
+      return {
+        gapText: `Kore wa ____ desu.`,
+        gapTextHint: `Gesucht ist "${entry.english}". Lesung: ${entry.reading}.`,
+      };
+    case 'verbs':
+      return {
+        gapText: `Watashi wa mainichi Nihongo o ____.`,
+        gapTextHint: `Gesucht ist das Verb "${entry.english}".`,
+      };
+    case 'particles':
+      return buildParticleGapTextPrompt(entry);
+  }
+}
+
+function buildParticleGapTextPrompt(entry: VocabularyEntry): Pick<StudyPrompt, 'gapText' | 'gapTextHint'> {
+  const templates: Record<string, string> = {
+    'particle-wa': `Watashi ____ gakusei desu.`,
+    'particle-ga': `Neko ____ suki desu.`,
+    'particle-wo': `Hon ____ yomimasu.`,
+    'particle-ni': `Gakkou ____ ikimasu.`,
+    'particle-de': `Toshokan ____ benkyou shimasu.`,
+    'particle-mo': `Watashi ____ gakusei desu.`,
+    'particle-ka': `Daijoubu desu ____`,
+    'particle-no': `Watashi ____ hon desu.`,
+    'word-kara': `Ame da ____ ikimasen.`,
+    'word-demo': `Isogashii. ____ ikimasu.`,
+  };
+
+  return {
+    gapText: templates[entry.id] ?? `____`,
+    gapTextHint: `Gesucht ist "${entry.english}". ${entry.notes}`,
+  };
+}
+
+function buildSentencePrompt(
+  entry: VocabularyEntry,
+  skill: LearningSkill,
+): Pick<StudyPrompt, 'sentencePrompt' | 'expectedSentence'> {
+  switch (entry.category) {
+    case 'nouns':
+      return skill === 'learnGermanPhrase'
+        ? {
+            sentencePrompt: `${entry.japanese} wa koko desu.`,
+            expectedSentence: `${entry.english} ist hier.`,
+          }
+        : {
+            sentencePrompt: `Sage auf Japanisch: "${entry.english} ist hier."`,
+            expectedSentence: `${entry.japanese} wa koko desu.|${entry.reading} wa koko desu.|${entry.romaji} wa koko desu.`,
+          };
+    case 'verbs':
+      return skill === 'learnGermanPhrase'
+        ? {
+            sentencePrompt: `Watashi wa mainichi ${entry.japanese}.`,
+            expectedSentence: `Ich ${pickGermanVerbSentence(entry)} jeden Tag.`,
+          }
+        : {
+            sentencePrompt: `Sage auf Japanisch: "Ich ${pickGermanVerbSentence(entry)} jeden Tag."`,
+            expectedSentence: `Watashi wa mainichi ${entry.japanese}.|watashi wa mainichi ${entry.romaji}.`,
+          };
+    case 'particles':
+      return skill === 'learnGermanPhrase'
+        ? {
+            sentencePrompt: buildParticleSentence(entry).japanese,
+            expectedSentence: buildParticleSentence(entry).german,
+          }
+        : {
+            sentencePrompt: `Sage auf Japanisch: "${buildParticleSentence(entry).german}"`,
+            expectedSentence: buildParticleSentence(entry).japaneseRomaji,
+          };
+  }
+}
+
+function pickGermanVerbSentence(entry: VocabularyEntry): string {
+  if (entry.english.includes(',')) {
+    return entry.english.split(',')[0].trim();
+  }
+
+  if (entry.english.includes('/')) {
+    return entry.english.split('/')[0].trim();
+  }
+
+  return entry.english.trim();
+}
+
+function buildParticleSentence(entry: VocabularyEntry): {
+  japanese: string;
+  japaneseRomaji: string;
+  german: string;
+} {
+  const templates: Record<string, { japanese: string; japaneseRomaji: string; german: string }> = {
+    'particle-wa': {
+      japanese: 'Watashi wa gakusei desu.',
+      japaneseRomaji: 'Watashi wa gakusei desu.|わたし は がくせい です。',
+      german: 'Ich bin Schueler.',
+    },
+    'particle-ga': {
+      japanese: 'Neko ga suki desu.',
+      japaneseRomaji: 'Neko ga suki desu.|ねこ が すき です。',
+      german: 'Ich mag Katzen.',
+    },
+    'particle-wo': {
+      japanese: 'Hon wo yomimasu.',
+      japaneseRomaji: 'Hon wo yomimasu.|ほん を よみます。',
+      german: 'Ich lese ein Buch.',
+    },
+    'particle-ni': {
+      japanese: 'Gakkou ni ikimasu.',
+      japaneseRomaji: 'Gakkou ni ikimasu.|がっこう に いきます。',
+      german: 'Ich gehe zur Schule.',
+    },
+    'particle-de': {
+      japanese: 'Toshokan de benkyou shimasu.',
+      japaneseRomaji: 'Toshokan de benkyou shimasu.|としょかん で べんきょう します。',
+      german: 'Ich lerne in der Bibliothek.',
+    },
+    'particle-mo': {
+      japanese: 'Watashi mo gakusei desu.',
+      japaneseRomaji: 'Watashi mo gakusei desu.|わたし も がくせい です。',
+      german: 'Ich bin auch Schueler.',
+    },
+    'particle-ka': {
+      japanese: 'Daijoubu desu ka.',
+      japaneseRomaji: 'Daijoubu desu ka.|だいじょうぶ です か。',
+      german: 'Ist alles in Ordnung?',
+    },
+    'particle-no': {
+      japanese: 'Watashi no hon desu.',
+      japaneseRomaji: 'Watashi no hon desu.|わたし の ほん です。',
+      german: 'Das ist mein Buch.',
+    },
+    'word-kara': {
+      japanese: 'Ame da kara ikimasen.',
+      japaneseRomaji: 'Ame da kara ikimasen.|あめ だ から いきません。',
+      german: 'Ich gehe nicht, weil es regnet.',
+    },
+    'word-demo': {
+      japanese: 'Isogashii. Demo ikimasu.',
+      japaneseRomaji: 'Isogashii. Demo ikimasu.|いそがしい。 でも いきます。',
+      german: 'Ich bin beschaeftigt. Aber ich gehe.',
+    },
+  };
+
+  return templates[entry.id] ?? {
+    japanese: `${entry.japanese} desu.`,
+    japaneseRomaji: `${entry.romaji} desu.`,
+    german: `${entry.english}.`,
+  };
 }

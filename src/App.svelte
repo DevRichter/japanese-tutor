@@ -1,8 +1,32 @@
-<script lang="ts">
+﻿<script lang="ts">
   import { onMount } from 'svelte';
-  import nounsMarkdown from '../resources/nouns.md?raw';
-  import verbsMarkdown from '../resources/verbs.md?raw';
-  import particlesMarkdown from '../resources/particles.md?raw';
+  import ChatComposer from './lib/components/ChatComposer.svelte';
+  import ChatHeader from './lib/components/ChatHeader.svelte';
+  import DropboxSyncPanel from './lib/components/DropboxSyncPanel.svelte';
+  import MessageList from './lib/components/MessageList.svelte';
+  import SessionSelector from './lib/components/SessionSelector.svelte';
+  import {
+    clearDropboxSession,
+    downloadMarkdownFile,
+    finishDropboxAuthFromUrl,
+    getDropboxSession,
+    isDropboxConfigured,
+    startDropboxAuth,
+    uploadMarkdownFile,
+    type DropboxSession,
+  } from './lib/dropbox';
+  import {
+    exportVocabularyDocuments,
+    importVocabularyDocument,
+    mergeCategoryEntries,
+  } from './lib/nouns-sync';
+  import {
+    createDefaultSessionProgress,
+    loadSessionProgress,
+    persistSessionProgress,
+    updateSessionProgress,
+    type SessionProgressMap,
+  } from './lib/session-progress';
   import {
     applyReview,
     buildFeedback,
@@ -10,19 +34,18 @@
     createIntro,
     evaluateAnswer,
     findEntry,
-    parseVocabularyTable,
+    getLearningSkillLabel,
     pickNextPrompt,
+    type LearningSkill,
     type Message,
     type StudyPrompt,
     type VocabularyEntry,
   } from './lib/tutor';
+  import { loadProgress, persistProgress, seededVocabulary } from './lib/vocabulary-store';
 
-  const storageKey = 'japanese-tutor-progress-v1';
-  const seededVocabulary = [
-    ...parseVocabularyTable(nounsMarkdown, 'nouns'),
-    ...parseVocabularyTable(verbsMarkdown, 'verbs'),
-    ...parseVocabularyTable(particlesMarkdown, 'particles'),
-  ];
+  const SKIP_ANSWERS = ['ich weiss es nicht', 'ich weiß es nicht', 'keine ahnung', 'weiter', 'skip', 'pass'];
+  const DROPBOX_AUTOSYNC_KEY = 'dropbox-auto-sync-v1';
+  const DROPBOX_LAST_SYNC_KEY = 'dropbox-last-sync-v1';
 
   let entries: VocabularyEntry[] = [];
   let messages: Message[] = [];
@@ -33,42 +56,34 @@
   let speechError = '';
   let speakTutor = false;
   let recognition: SpeechRecognition | null = null;
+  let dropboxConfigured = false;
+  let dropboxSession: DropboxSession | null = null;
+  let dropboxBusy = false;
+  let dropboxStatus = '';
+  let dropboxError = '';
+  let dropboxAutoSync = false;
+  let lastSyncedAt = '';
+  let selectedSkill: LearningSkill = 'learnVocabulary';
+  let sessionProgress: SessionProgressMap = createDefaultSessionProgress();
 
   $: dueCount = entries.filter((entry) => entry.nextReviewAt <= today()).length;
   $: totalCount = entries.length;
   $: currentEntry = currentPrompt ? findEntry(entries, currentPrompt.cardId) ?? null : null;
+  $: dropboxConnected = Boolean(dropboxSession);
 
-  onMount(() => {
+  onMount(async () => {
     entries = loadProgress();
     speechSupported = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    dropboxConfigured = isDropboxConfigured();
+    dropboxSession = getDropboxSession();
+    dropboxAutoSync = localStorage.getItem(DROPBOX_AUTOSYNC_KEY) === 'true';
+    lastSyncedAt = localStorage.getItem(DROPBOX_LAST_SYNC_KEY) ?? '';
+    sessionProgress = loadSessionProgress();
+    await restoreDropboxConnection();
 
-    pushTutor(createIntro(entries));
+    pushTutor(createIntro(entries, selectedSkill));
     askNextQuestion();
   });
-
-  function loadProgress(): VocabularyEntry[] {
-    const saved = localStorage.getItem(storageKey);
-
-    if (!saved) {
-      return seededVocabulary;
-    }
-
-    try {
-      const parsed = JSON.parse(saved) as VocabularyEntry[];
-
-      if (!Array.isArray(parsed) || parsed.length === 0) {
-        return seededVocabulary;
-      }
-
-      return parsed;
-    } catch {
-      return seededVocabulary;
-    }
-  }
-
-  function persistProgress(nextEntries: VocabularyEntry[]) {
-    localStorage.setItem(storageKey, JSON.stringify(nextEntries));
-  }
 
   function today(): string {
     return new Date().toISOString().slice(0, 10);
@@ -95,7 +110,7 @@
   }
 
   function askNextQuestion(previousCardId?: string) {
-    currentPrompt = pickNextPrompt(entries, previousCardId);
+    currentPrompt = pickNextPrompt(entries, selectedSkill, previousCardId);
 
     if (!currentPrompt) {
       pushTutor('Keine Lerninhalte geladen.');
@@ -136,13 +151,12 @@
     }
 
     const lowered = value.trim().toLowerCase();
-    const success =
-      !["ich weiss es nicht", "ich weiß es nicht", "keine ahnung", "weiter", "skip", "pass"].includes(lowered) &&
-      evaluateAnswer(value, activeEntry, currentPrompt);
+    const success = !SKIP_ANSWERS.includes(lowered) && evaluateAnswer(value, activeEntry, currentPrompt);
 
     const updatedEntry = applyReview(activeEntry, success);
-    entries = entries.map((entry) => (entry.id === updatedEntry.id ? updatedEntry : entry));
-    persistProgress(entries);
+    const nextEntries = entries.map((entry) => (entry.id === updatedEntry.id ? updatedEntry : entry));
+    persistEntries(nextEntries, true);
+    updateSelectedSessionProgress(success);
 
     pushTutor(buildFeedback(updatedEntry, success));
     askNextQuestion(updatedEntry.id);
@@ -157,11 +171,12 @@
   }
 
   function resetProgress() {
-    entries = seededVocabulary;
-    persistProgress(entries);
+    persistEntries(seededVocabulary, true);
+    sessionProgress = createDefaultSessionProgress();
+    persistSessionProgress(sessionProgress);
     messages = [];
     currentPrompt = null;
-    pushTutor(createIntro(entries));
+    pushTutor(createIntro(entries, selectedSkill));
     askNextQuestion();
   }
 
@@ -203,6 +218,178 @@
     recognition.start();
     isListening = true;
   }
+
+  async function restoreDropboxConnection() {
+    if (!dropboxConfigured) {
+      return;
+    }
+
+    const result = await finishDropboxAuthFromUrl();
+
+    if (result.status === 'connected') {
+      dropboxSession = getDropboxSession();
+      dropboxStatus = result.message ?? '';
+      dropboxError = '';
+      return;
+    }
+
+    if (result.status === 'error') {
+      dropboxSession = null;
+      dropboxStatus = '';
+      dropboxError = result.message ?? 'Dropbox-Anmeldung fehlgeschlagen.';
+    }
+  }
+
+  async function connectDropbox() {
+    dropboxError = '';
+    dropboxStatus = '';
+
+    try {
+      await startDropboxAuth();
+    } catch (error) {
+      dropboxError = error instanceof Error ? error.message : 'Dropbox-Verbindung fehlgeschlagen.';
+    }
+  }
+
+  function disconnectDropbox() {
+    clearDropboxSession();
+    dropboxSession = null;
+    dropboxStatus = 'Dropbox getrennt.';
+    dropboxError = '';
+  }
+
+  async function uploadAllVocabulary() {
+    if (!dropboxSession) {
+      dropboxError = 'Bitte zuerst Dropbox verbinden.';
+      return;
+    }
+
+    dropboxBusy = true;
+    dropboxError = '';
+    dropboxStatus = '';
+
+    try {
+      await syncAllToDropbox();
+      dropboxStatus = 'Alle Vokabeldateien wurden nach Dropbox hochgeladen.';
+    } catch (error) {
+      handleDropboxError(error);
+    } finally {
+      dropboxBusy = false;
+    }
+  }
+
+  async function downloadAllVocabulary() {
+    if (!dropboxSession) {
+      dropboxError = 'Bitte zuerst Dropbox verbinden.';
+      return;
+    }
+
+    dropboxBusy = true;
+    dropboxError = '';
+    dropboxStatus = '';
+
+    try {
+      let nextEntries = entries;
+      const documents = exportVocabularyDocuments(entries);
+
+      for (const document of documents) {
+        const markdown = await downloadMarkdownFile(dropboxSession, document.path);
+        const importedEntries = importVocabularyDocument(document.category, markdown);
+        nextEntries = mergeCategoryEntries(nextEntries, document.category, importedEntries);
+      }
+
+      persistEntries(nextEntries, false);
+      currentPrompt = null;
+      askNextQuestion();
+      updateLastSyncedAt();
+      dropboxStatus = 'Alle Vokabeldateien wurden aus Dropbox geladen.';
+    } catch (error) {
+      handleDropboxError(error);
+    } finally {
+      dropboxBusy = false;
+    }
+  }
+
+  function toggleDropboxAutoSync() {
+    dropboxAutoSync = !dropboxAutoSync;
+    localStorage.setItem(DROPBOX_AUTOSYNC_KEY, String(dropboxAutoSync));
+    dropboxStatus = dropboxAutoSync ? 'Auto-Sync aktiviert.' : 'Auto-Sync deaktiviert.';
+    dropboxError = '';
+  }
+
+  function handleDropboxError(error: unknown) {
+    const message = error instanceof Error ? error.message : 'Dropbox-Synchronisierung fehlgeschlagen.';
+    dropboxError = message;
+    dropboxStatus = '';
+
+    if (message.includes('abgelaufen')) {
+      dropboxSession = null;
+    }
+  }
+
+  function persistEntries(nextEntries: VocabularyEntry[], autoSync: boolean) {
+    entries = nextEntries;
+    persistProgress(entries);
+
+    if (autoSync) {
+      void queueAutoSync();
+    }
+  }
+
+  async function queueAutoSync() {
+    if (!dropboxConfigured || !dropboxAutoSync || !dropboxSession || dropboxBusy) {
+      return;
+    }
+
+    dropboxBusy = true;
+    dropboxError = '';
+
+    try {
+      await syncAllToDropbox();
+      dropboxStatus = 'Aenderungen wurden automatisch mit Dropbox synchronisiert.';
+    } catch (error) {
+      handleDropboxError(error);
+    } finally {
+      dropboxBusy = false;
+    }
+  }
+
+  async function syncAllToDropbox() {
+    if (!dropboxSession) {
+      throw new Error('Bitte zuerst Dropbox verbinden.');
+    }
+
+    const documents = exportVocabularyDocuments(entries);
+
+    for (const document of documents) {
+      await uploadMarkdownFile(dropboxSession, document.path, document.markdown);
+    }
+
+    updateLastSyncedAt();
+  }
+
+  function updateLastSyncedAt() {
+    lastSyncedAt = new Date().toLocaleString('de-DE');
+    localStorage.setItem(DROPBOX_LAST_SYNC_KEY, lastSyncedAt);
+  }
+
+  function selectSkill(skill: LearningSkill) {
+    if (selectedSkill === skill) {
+      return;
+    }
+
+    selectedSkill = skill;
+    messages = [];
+    inputText = '';
+    currentPrompt = null;
+    pushTutor(createIntro(entries, selectedSkill));
+    askNextQuestion();
+  }
+
+  function updateSelectedSessionProgress(success: boolean) {
+    sessionProgress = updateSessionProgress(sessionProgress, selectedSkill, success);
+    persistSessionProgress(sessionProgress);
+  }
 </script>
 
 <svelte:head>
@@ -215,60 +402,44 @@
 
 <main class="shell">
   <section class="chat panel">
-    <div class="panel-header">
-      <div>
-        <p class="eyebrow">Japanisch-Tutor</p>
-        <h2>Chat zum Satzlernen</h2>
-        {#if currentEntry}
-          <p class="subtle">
-            Aktuell: {currentEntry.japanese} · naechste Wiederholung {currentEntry.nextReviewAt}
-          </p>
-        {/if}
-      </div>
+    <ChatHeader
+      currentEntry={currentEntry}
+      dueCount={dueCount}
+      totalCount={totalCount}
+      bind:speakTutor
+      onReset={resetProgress}
+    />
 
-      <div class="header-actions">
-        <div class="status-pill">{dueCount} faellig</div>
-        <div class="status-pill">{totalCount} Eintraege</div>
-        <label class="toggle">
-          <input type="checkbox" bind:checked={speakTutor} />
-          <span>Stimme</span>
-        </label>
-        <button class="secondary small" type="button" on:click={resetProgress}>Zuruecksetzen</button>
-      </div>
-    </div>
+    <SessionSelector
+      {selectedSkill}
+      {sessionProgress}
+      onSelectSkill={selectSkill}
+    />
 
-    <div class="messages">
-      {#each messages as message}
-        <article class:learner={message.role === 'user'} class="message">
-          <p>{message.text}</p>
-        </article>
-      {/each}
-    </div>
+    <DropboxSyncPanel
+      configured={dropboxConfigured}
+      connected={dropboxConnected}
+      busy={dropboxBusy}
+      autoSyncEnabled={dropboxAutoSync}
+      status={dropboxStatus}
+      error={dropboxError}
+      {lastSyncedAt}
+      onConnect={connectDropbox}
+      onDisconnect={disconnectDropbox}
+      onUploadAll={uploadAllVocabulary}
+      onDownloadAll={downloadAllVocabulary}
+      onToggleAutoSync={toggleDropboxAutoSync}
+    />
 
-    <div class="composer">
-      <textarea
-        bind:value={inputText}
-        rows="3"
-        placeholder="Schreibe deine Antwort oder nutze das Mikrofon."
-        on:keydown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault();
-            submitText();
-          }
-        }}
-      ></textarea>
+    <MessageList {messages} />
 
-      <div class="composer-actions">
-        <button class="secondary" type="button" on:click={toggleListening}>
-          {isListening ? 'Mikro stoppen' : 'Sprechen'}
-        </button>
-        <button class="secondary" type="button" on:click={markForgot}>Ich weiss es nicht</button>
-        <button class="primary" type="button" on:click={submitText}>Senden</button>
-      </div>
-
-      {#if speechError}
-        <p class="error">{speechError}</p>
-      {/if}
-    </div>
+    <ChatComposer
+      bind:value={inputText}
+      {isListening}
+      {speechError}
+      onSubmit={submitText}
+      onForgot={markForgot}
+      onToggleListening={toggleListening}
+    />
   </section>
 </main>
